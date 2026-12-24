@@ -199,6 +199,8 @@ internal static class Program
         Console.WriteLine("skills: " + string.Join(" · ", d.Skills.Select(kv => $"{kv.Key} ×{kv.Value}")));
         Console.WriteLine("hooks: " + string.Join(" · ", d.Hooks.Select(kv => $"{kv.Key} ×{kv.Value}")));
         Console.WriteLine($"sub-agents: inOut={sub.InOut} cache={sub.Cache}");
+        var cost = Pricing.CostQueries.ForSession(conn, sessionId);
+        Console.WriteLine($"est. cost (stored replies): main=${cost.Main.Total:0.00} sub-agents=${cost.Agents.Total:0.00}");
     }
 
     /// <summary>Headless check for provider routing + a live fetch: normalizes the key, resolves

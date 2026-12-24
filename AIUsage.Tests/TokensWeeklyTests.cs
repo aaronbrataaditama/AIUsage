@@ -25,13 +25,10 @@ public class TokensWeeklyTests
     private static void AddBucketed(TestDb db, string id, string startedAt, params (string Day, long Tokens)[] days)
     {
         var a = new SessionAggregate { SessionId = id, FilePath = File1, StartedAt = startedAt };
-        foreach (var (day, tokens) in days)
-        {
-            a.AddDaily(day, tokens, 0);
-            a.InputTokens += tokens;
-        }
         SessionRepo.Upsert(db.Conn, a);
-        SessionDailyRepo.Accumulate(db.Conn, a);
+        ReplyUsageRepo.Upsert(db.Conn, id, File1, isSubagent: false,
+            days.Select(d => new Reply($"{id}-{d.Day}", null, d.Day, d.Tokens, 0, 0, 0, 0)));
+        ReplyUsageRepo.RecomputeSession(db.Conn, id);
     }
 
     [Fact]

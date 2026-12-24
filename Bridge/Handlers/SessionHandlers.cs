@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AIUsage.Data;
 using AIUsage.Data.Repositories;
+using AIUsage.Pricing;
 using AIUsage.Scanner;
 using AIUsage.Tickets;
 
@@ -61,22 +62,34 @@ public static partial class SessionHandlers
             var category = row.GetValueOrDefault("categoryName") as string
                            ?? (editN >= readN ? "Generated code" : "Investigated");
 
+            // Stored replies are what the dashboard counts, so use them for tokens and cost whenever
+            // the session has any. Otherwise (not scanned yet, or its transcript was gone before
+            // replies were stored) use the re-parse, else the stored totals.
+            var stored = CostQueries.ForSession(conn, sessionId);
+            var modelTokens = stored.Models.Count > 0 ? stored.Models
+                : d is not null
+                    ? [.. d.Models.OrderByDescending(kv => kv.Value.Output).ThenByDescending(kv => kv.Value.Input)
+                        .Select(kv => new ModelTokens(kv.Key, kv.Value.Input, kv.Value.Output, kv.Value.CacheCreation, kv.Value.CacheRead))]
+                    : new List<ModelTokens>
+                    {
+                        new(row.GetValueOrDefault("model") as string ?? "unknown",
+                            L(row.GetValueOrDefault("inputTokens")), L(row.GetValueOrDefault("outputTokens")),
+                            L(row.GetValueOrDefault("cacheCreationTokens")), L(row.GetValueOrDefault("cacheReadTokens")))
+                    };
+            var mainCost = stored.Models.Count > 0
+                ? stored.Main
+                : modelTokens.Aggregate(default(CostParts), (sum, m) => sum
+                    + ModelRates.Cost(m.Model, false, m.Input, m.Output, m.CacheCreation, 0, m.CacheRead));
+            if (stored.AgentInOut + stored.AgentCacheCreation + stored.AgentCacheRead > 0)
+                sub = new(stored.AgentInOut, stored.AgentCacheCreation, stored.AgentCacheRead);
+            var rate = ModelRates.For(row.GetValueOrDefault("model") as string);
+
             // Prefer the deep re-parse; fall back to stored counters if the transcript is gone.
             var tools = d is null
                 ? null
                 : d.ToolCounts.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key)
                     .Select(kv => new { name = kv.Key, count = kv.Value }).ToList();
-            var models = d is null
-                ? null
-                : d.Models.OrderByDescending(kv => kv.Value.Output).ThenByDescending(kv => kv.Value.Input)
-                    .Select(kv => new
-                    {
-                        model = kv.Key,
-                        input = kv.Value.Input,
-                        output = kv.Value.Output,
-                        cacheCreation = kv.Value.CacheCreation,
-                        cacheRead = kv.Value.CacheRead
-                    }).ToList();
+            var models = d is null ? null : modelTokens;
 
             // name/count lists for the "Agents & extensions" panel.
             static List<object> ByCountDesc(Dictionary<string, int> src) =>
@@ -111,11 +124,10 @@ public static partial class SessionHandlers
                 category,
                 links = row.GetValueOrDefault("links"),
 
-                // Token totals: deep re-parse when available, else stored counters.
-                inputTokens = d?.InputTokens ?? L(row.GetValueOrDefault("inputTokens")),
-                outputTokens = d?.OutputTokens ?? L(row.GetValueOrDefault("outputTokens")),
-                cacheCreationTokens = d?.CacheCreationTokens ?? L(row.GetValueOrDefault("cacheCreationTokens")),
-                cacheReadTokens = d?.CacheReadTokens ?? L(row.GetValueOrDefault("cacheReadTokens")),
+                inputTokens = modelTokens.Sum(m => m.Input),
+                outputTokens = modelTokens.Sum(m => m.Output),
+                cacheCreationTokens = modelTokens.Sum(m => m.CacheCreation),
+                cacheReadTokens = modelTokens.Sum(m => m.CacheRead),
 
                 promptCount = d?.PromptCount ?? (int)L(row.GetValueOrDefault("userMessageCount")),
                 replyCount = d?.ReplyCount ?? 0,
@@ -127,6 +139,16 @@ public static partial class SessionHandlers
 
                 tools,
                 models,
+                cost = new
+                {
+                    input = mainCost.Input,
+                    output = mainCost.Output,
+                    cacheWrite = mainCost.CacheWrite,
+                    cacheRead = mainCost.CacheRead,
+                    agents = stored.Agents.Total,
+                    total = mainCost.Total + stored.Agents.Total,
+                    rate
+                },
                 agents,
                 skills,
                 hooks,

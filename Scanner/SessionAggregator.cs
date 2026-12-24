@@ -1,7 +1,32 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace AIUsage.Scanner;
+
+/// <summary>
+/// The billed usage of one assistant reply. Claude Code writes a reply across several transcript
+/// lines (one per content block) and repeats the usage on each, so usage must be counted per reply,
+/// never per line — summing lines overstates tokens by about 2x.
+/// </summary>
+/// <param name="Id">The API message id; falls back to the line's uuid, then to a hash of the line.</param>
+/// <param name="Day">Local calendar day (<c>yyyy-MM-dd</c>) it was sent, or null if unknown.</param>
+public sealed record Reply(string Id, string? Model, string? Day,
+    long Input, long Output, long CacheWrite5m, long CacheWrite1h, long CacheRead)
+{
+    public long CacheWrite => CacheWrite5m + CacheWrite1h;
+
+    /// <summary>Combine two lines of the same reply. A line written mid-stream can carry a lower
+    /// count than the final one, so each field keeps its maximum.</summary>
+    public Reply Merge(Reply other) => new(Id, Model ?? other.Model, Day ?? other.Day,
+        Math.Max(Input, other.Input), Math.Max(Output, other.Output),
+        Math.Max(CacheWrite5m, other.CacheWrite5m), Math.Max(CacheWrite1h, other.CacheWrite1h),
+        Math.Max(CacheRead, other.CacheRead));
+
+    public static void AddTo(Dictionary<string, Reply> replies, Reply reply) =>
+        replies[reply.Id] = replies.TryGetValue(reply.Id, out var seen) ? seen.Merge(reply) : reply;
+}
 
 /// <summary>
 /// Per-session aggregate built from transcript lines. All counters are additive so
@@ -21,19 +46,10 @@ public sealed class SessionAggregate
     public long InputTokens, OutputTokens, CacheCreationTokens, CacheReadTokens;
     public int EditCount, WriteCount, ReadCount, BashCount, OtherToolCount, UserMessageCount;
     public string? CcVersion;
-    /// <summary>
-    /// Local calendar day (<c>yyyy-MM-dd</c>) → tokens spent on that day, additive like the flat
-    /// counters above. A Claude Code session routinely spans days (resume), so attributing its whole
-    /// token count to <c>started_at</c> misreports any "today"/"this week" figure; these buckets put
-    /// the tokens on the day they were actually spent.
-    /// </summary>
-    public Dictionary<string, (long In, long Out)> DailyTokens { get; } = [];
+    /// <summary>Message id → that reply's usage, each reply once. The token totals above are the sums
+    /// of these; the scanner stores them as <c>ReplyUsage</c> rows.</summary>
+    public Dictionary<string, Reply> Replies { get; } = [];
 
-    public void AddDaily(string day, long input, long output)
-    {
-        var cur = DailyTokens.GetValueOrDefault(day);
-        DailyTokens[day] = (cur.In + input, cur.Out + output);
-    }
     /// <summary>key → inferred_from (branch|cwd|prompt_text), highest-priority source wins.</summary>
     public Dictionary<string, string> TicketKeys { get; } = [];
 }
@@ -59,7 +75,7 @@ public sealed class SessionAggregator(TicketKeyInferrer inferrer)
             try
             {
                 using var doc = JsonDocument.Parse(line);
-                ParseLine(doc.RootElement, filePath, sessions);
+                ParseLine(doc.RootElement, line, filePath, sessions);
             }
             catch (JsonException)
             {
@@ -72,12 +88,20 @@ public sealed class SessionAggregator(TicketKeyInferrer inferrer)
             if (inferrer.IsRealBranch(agg.GitBranch))
                 AddKeys(agg, inferrer.Extract(agg.GitBranch), "branch");
             AddKeys(agg, inferrer.Extract(agg.ProjectDir), "cwd");
+
+            foreach (var reply in agg.Replies.Values)
+            {
+                agg.InputTokens += reply.Input;
+                agg.OutputTokens += reply.Output;
+                agg.CacheCreationTokens += reply.CacheWrite;
+                agg.CacheReadTokens += reply.CacheRead;
+            }
         }
 
         return sessions;
     }
 
-    private void ParseLine(JsonElement root, string filePath, Dictionary<string, SessionAggregate> sessions)
+    private void ParseLine(JsonElement root, string line, string filePath, Dictionary<string, SessionAggregate> sessions)
     {
         if (root.ValueKind != JsonValueKind.Object) return;
         if (!TryGetString(root, "sessionId", out var sessionId)) return;
@@ -86,10 +110,8 @@ public sealed class SessionAggregator(TicketKeyInferrer inferrer)
         if (!sessions.TryGetValue(sessionId, out var agg))
             sessions[sessionId] = agg = new SessionAggregate { SessionId = sessionId, FilePath = filePath };
 
-        string? timestamp = null;
         if (TryGetString(root, "timestamp", out var ts))
         {
-            timestamp = ts;
             if (agg.StartedAt is null || string.CompareOrdinal(ts, agg.StartedAt) < 0) agg.StartedAt = ts;
             if (agg.EndedAt is null || string.CompareOrdinal(ts, agg.EndedAt) > 0) agg.EndedAt = ts;
         }
@@ -100,7 +122,7 @@ public sealed class SessionAggregator(TicketKeyInferrer inferrer)
         if (!TryGetString(root, "type", out var type)) return;
         switch (type)
         {
-            case "assistant": ParseAssistant(root, agg, timestamp); break;
+            case "assistant": ParseAssistant(root, line, agg); break;
             case "user": ParseUser(root, agg); break;
             case "ai-title":
                 if (!agg.TitleIsCustom && TryGetString(root, "aiTitle", out var aiTitle))
@@ -116,24 +138,13 @@ public sealed class SessionAggregator(TicketKeyInferrer inferrer)
         }
     }
 
-    private static void ParseAssistant(JsonElement root, SessionAggregate agg, string? timestamp)
+    private static void ParseAssistant(JsonElement root, string line, SessionAggregate agg)
     {
         if (!root.TryGetProperty("message", out var msg) || msg.ValueKind != JsonValueKind.Object) return;
 
         if (TryGetString(msg, "model", out var model)) agg.Model = model;
 
-        if (msg.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
-        {
-            var input = GetLong(usage, "input_tokens");
-            var output = GetLong(usage, "output_tokens");
-            agg.InputTokens += input;
-            agg.OutputTokens += output;
-            agg.CacheCreationTokens += GetLong(usage, "cache_creation_input_tokens");
-            agg.CacheReadTokens += GetLong(usage, "cache_read_input_tokens");
-            // Same in+out figure as the flat counters, bucketed by the message's own day.
-            if ((input != 0 || output != 0) && LocalDay(timestamp) is { } day)
-                agg.AddDaily(day, input, output);
-        }
+        if (ReadReply(root, line) is { } reply) Reply.AddTo(agg.Replies, reply);
 
         if (msg.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
         {
@@ -152,6 +163,54 @@ public sealed class SessionAggregator(TicketKeyInferrer inferrer)
                 }
             }
         }
+    }
+
+    /// <summary>The usage carried by one assistant line, or null if it has none.</summary>
+    private static Reply? ReadReply(JsonElement root, string line)
+    {
+        if (!TryGetString(root, "type", out var type) || type != "assistant") return null;
+        if (!root.TryGetProperty("message", out var msg) || msg.ValueKind != JsonValueKind.Object) return null;
+        if (!msg.TryGetProperty("usage", out var usage) || usage.ValueKind != JsonValueKind.Object) return null;
+
+        // The 5m/1h split is a breakdown of cache_creation_input_tokens; without one, assume 5m.
+        var cacheWrite = GetLong(usage, "cache_creation_input_tokens");
+        var oneHour = usage.TryGetProperty("cache_creation", out var split) && split.ValueKind == JsonValueKind.Object
+            ? Math.Min(cacheWrite, GetLong(split, "ephemeral_1h_input_tokens"))
+            : 0;
+
+        return new Reply(
+            ReplyId(root, msg, line),
+            TryGetString(msg, "model", out var model) && model.Length > 0 ? model : null,
+            TryGetString(root, "timestamp", out var ts) ? LocalDay(ts) : null,
+            GetLong(usage, "input_tokens"), GetLong(usage, "output_tokens"),
+            cacheWrite - oneHour, oneHour, GetLong(usage, "cache_read_input_tokens"));
+    }
+
+    private static string ReplyId(JsonElement root, JsonElement msg, string line)
+    {
+        if (TryGetString(msg, "id", out var id) && id.Length > 0) return id;
+        if (TryGetString(root, "uuid", out var uuid) && uuid.Length > 0) return "uuid:" + uuid;
+        return "line:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(line)));
+    }
+
+    /// <summary>Every reply in a sub-agent transcript, each once. Unlike <see cref="Aggregate"/> this
+    /// accepts sidechain lines (a sub-agent transcript is nothing else) and ignores their sessionId:
+    /// the owning session is the one whose folder the file sits in.</summary>
+    public static Dictionary<string, Reply> ReadReplies(IEnumerable<string> lines)
+    {
+        var replies = new Dictionary<string, Reply>();
+        foreach (var line in lines)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(line);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object && ReadReply(doc.RootElement, line) is { } reply)
+                    Reply.AddTo(replies, reply);
+            }
+            catch (JsonException) { /* skip truncated/partial line */ }
+        }
+        return replies;
     }
 
     private void ParseUser(JsonElement root, SessionAggregate agg)
@@ -257,44 +316,21 @@ public sealed class SessionAggregator(TicketKeyInferrer inferrer)
         catch (IOException) { return default; }
         catch (UnauthorizedAccessException) { return default; }
 
-        long inOut = 0, cc = 0, cr = 0;
+        // One map across all files: a forked sub-agent's transcript repeats its parent's replies.
+        var replies = new Dictionary<string, Reply>();
         foreach (var file in files)
         {
-            var u = SumUsage(file);
-            inOut += u.InOut; cc += u.CacheCreation; cr += u.CacheRead;
-        }
-        return new SubagentUsage(inOut, cc, cr);
-    }
-
-    /// <summary>Sum a transcript's assistant-turn usage, split into in+out and the two cache fields.
-    /// Best-effort — IO/parse errors yield a partial sum.</summary>
-    private static SubagentUsage SumUsage(string filePath)
-    {
-        long inOut = 0, cc = 0, cr = 0;
-        try
-        {
-            foreach (var line in File.ReadLines(filePath))
+            try
             {
-                if (string.IsNullOrWhiteSpace(line)) continue;
-                try
-                {
-                    using var doc = JsonDocument.Parse(line);
-                    var root = doc.RootElement;
-                    if (root.ValueKind != JsonValueKind.Object) continue;
-                    if (!TryGetString(root, "type", out var type) || type != "assistant") continue;
-                    if (!root.TryGetProperty("message", out var msg) || msg.ValueKind != JsonValueKind.Object) continue;
-                    if (msg.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
-                    {
-                        inOut += GetLong(usage, "input_tokens") + GetLong(usage, "output_tokens");
-                        cc += GetLong(usage, "cache_creation_input_tokens");
-                        cr += GetLong(usage, "cache_read_input_tokens");
-                    }
-                }
-                catch (JsonException) { /* skip truncated/partial line */ }
+                foreach (var reply in ReadReplies(File.ReadLines(file)).Values)
+                    Reply.AddTo(replies, reply);
             }
+            catch (IOException) { /* file busy — count the others */ }
         }
-        catch (IOException) { /* file busy — return partial */ }
-        return new SubagentUsage(inOut, cc, cr);
+        return new SubagentUsage(
+            replies.Values.Sum(r => r.Input + r.Output),
+            replies.Values.Sum(r => r.CacheWrite),
+            replies.Values.Sum(r => r.CacheRead));
     }
 
     // ── Session detail (on-demand deep re-parse of one transcript) ────────────────────────
@@ -310,7 +346,7 @@ public sealed class SessionAggregator(TicketKeyInferrer inferrer)
     public sealed class SessionDetail
     {
         public long InputTokens, OutputTokens, CacheCreationTokens, CacheReadTokens;
-        /// <summary>Assistant turns.</summary>
+        /// <summary>Assistant replies (a reply spans several transcript lines; counted once).</summary>
         public int ReplyCount;
         /// <summary>Real user prompts (string message.content — array content is tool-result noise).</summary>
         public int PromptCount;
@@ -344,7 +380,8 @@ public sealed class SessionAggregator(TicketKeyInferrer inferrer)
     public static SessionDetail ReadDetail(string filePath, string sessionId)
     {
         var d = new SessionDetail();
-        var modelUsage = new Dictionary<string, long[]>(); // model → [in, out, cacheCreation, cacheRead]
+        var replies = new Dictionary<string, Reply>();
+        var replyIds = new HashSet<string>();
         var events = new List<(DateTimeOffset Ts, int Kind)>(); // Kind: 0 = prompt, 1 = assistant, 2 = tool-result
 
         try
@@ -371,18 +408,10 @@ public sealed class SessionAggregator(TicketKeyInferrer inferrer)
                     if (type == "assistant")
                     {
                         if (!root.TryGetProperty("message", out var msg) || msg.ValueKind != JsonValueKind.Object) continue;
-                        d.ReplyCount++;
+                        replyIds.Add(ReplyId(root, msg, line));
                         if (ts is { } at) events.Add((at, 1));
 
-                        var model = TryGetString(msg, "model", out var m) && m.Length > 0 ? m : "unknown";
-                        if (msg.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
-                        {
-                            long i = GetLong(usage, "input_tokens"), o = GetLong(usage, "output_tokens"),
-                                 cc = GetLong(usage, "cache_creation_input_tokens"), cr = GetLong(usage, "cache_read_input_tokens");
-                            d.InputTokens += i; d.OutputTokens += o; d.CacheCreationTokens += cc; d.CacheReadTokens += cr;
-                            if (!modelUsage.TryGetValue(model, out var arr)) modelUsage[model] = arr = new long[4];
-                            arr[0] += i; arr[1] += o; arr[2] += cc; arr[3] += cr;
-                        }
+                        if (ReadReply(root, line) is { } reply) Reply.AddTo(replies, reply);
                         if (msg.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
                         {
                             foreach (var block in content.EnumerateArray())
@@ -428,8 +457,17 @@ public sealed class SessionAggregator(TicketKeyInferrer inferrer)
         }
         catch (IOException) { /* file busy — return partial */ }
 
-        foreach (var (model, a) in modelUsage)
-            d.Models[model] = new ModelUsage(a[0], a[1], a[2], a[3]);
+        d.ReplyCount = replyIds.Count;
+        foreach (var model in replies.Values.GroupBy(r => r.Model ?? "unknown"))
+        {
+            var usage = new ModelUsage(model.Sum(r => r.Input), model.Sum(r => r.Output),
+                model.Sum(r => r.CacheWrite), model.Sum(r => r.CacheRead));
+            d.Models[model.Key] = usage;
+            d.InputTokens += usage.Input;
+            d.OutputTokens += usage.Output;
+            d.CacheCreationTokens += usage.CacheCreation;
+            d.CacheReadTokens += usage.CacheRead;
+        }
 
         // Time split: each gap between consecutive events is the wall time *before* the later event.
         // A gap before an assistant reply or a tool-result = the agent/tool working; before a human

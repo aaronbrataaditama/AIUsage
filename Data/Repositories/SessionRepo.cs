@@ -45,7 +45,9 @@ public static class SessionRepo
         cmd.ExecuteNonQuery();
     }
 
-    /// <summary>Insert or accumulate a parsed aggregate into the session row.</summary>
+    /// <summary>Insert a parsed aggregate, or accumulate it into the existing row. Tool and message
+    /// counters are additive; token columns are not touched on an existing row, because
+    /// <see cref="ReplyUsageRepo.RecomputeSession"/> derives them from the stored replies.</summary>
     public static void Upsert(SqliteConnection conn, SessionAggregate a)
     {
         using var cmd = conn.CreateCommand();
@@ -75,10 +77,6 @@ public static class SessionRepo
                     WHEN ended_at IS NULL THEN excluded.ended_at
                     WHEN excluded.ended_at IS NOT NULL AND excluded.ended_at > ended_at THEN excluded.ended_at
                     ELSE ended_at END,
-                input_tokens = input_tokens + excluded.input_tokens,
-                output_tokens = output_tokens + excluded.output_tokens,
-                cache_creation_tokens = cache_creation_tokens + excluded.cache_creation_tokens,
-                cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
                 edit_count = edit_count + excluded.edit_count,
                 write_count = write_count + excluded.write_count,
                 read_count = read_count + excluded.read_count,

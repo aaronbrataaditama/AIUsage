@@ -97,6 +97,24 @@ public static class Migrations
                 PRIMARY KEY (session_id, day)
             );
 
+            -- One row per billed assistant reply (v9), sub-agent replies included, keyed by the API
+            -- message id. Transcripts repeat a reply's usage on several lines and copy replies when a
+            -- session is forked, so this key is what makes each one count once. The token columns in
+            -- Sessions and the buckets in SessionDailyTokens are derived from the is_subagent = 0 rows.
+            CREATE TABLE IF NOT EXISTS ReplyUsage (
+                message_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES Sessions(id) ON DELETE CASCADE,
+                file_path TEXT NOT NULL,
+                is_subagent INTEGER NOT NULL DEFAULT 0,
+                model TEXT,
+                day TEXT,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_write_5m INTEGER NOT NULL DEFAULT 0,
+                cache_write_1h INTEGER NOT NULL DEFAULT 0,
+                cache_read INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE TABLE IF NOT EXISTS ManualEntries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ticket_key TEXT NOT NULL,
@@ -117,6 +135,8 @@ public static class Migrations
             CREATE INDEX IF NOT EXISTS idx_sessions_started ON Sessions(started_at);
             CREATE INDEX IF NOT EXISTS idx_toolusage_cat ON ToolUsage(category, name);
             CREATE INDEX IF NOT EXISTS idx_dailytokens_day ON SessionDailyTokens(day);
+            CREATE INDEX IF NOT EXISTS idx_replyusage_session ON ReplyUsage(session_id);
+            CREATE INDEX IF NOT EXISTS idx_replyusage_file ON ReplyUsage(file_path);
             """;
         cmd.ExecuteNonQuery();
 
@@ -127,11 +147,11 @@ public static class Migrations
         if (oldVersion is > 0 and < 6 && HasSessions(conn))
             SetSetting(conn, "toolusage_backfill_pending", "1");
 
-        // Same story for SessionDailyTokens in v7: the incremental scanner only buckets lines it
-        // reads from here on, so already-scanned transcripts need one full re-parse to get their
-        // per-day rows.
-        if (oldVersion is > 0 and < 7 && HasSessions(conn))
-            SetSetting(conn, "dailytokens_backfill_pending", "1");
+        // Same story for ReplyUsage in v9: already-scanned transcripts need one full re-read to get
+        // their replies. That also corrects their token totals, which counted a reply once per
+        // transcript line, and rebuilds SessionDailyTokens, so it replaces the v7 backfill.
+        if (oldVersion is > 0 and < 9 && HasSessions(conn))
+            SetSetting(conn, "replyusage_backfill_pending", "1");
 
         AddColumnIfMissing(conn, "Sessions", "title_is_custom", "INTEGER NOT NULL DEFAULT 0");
         AddColumnIfMissing(conn, "Tickets", "project", "TEXT");
@@ -151,7 +171,7 @@ public static class Migrations
             BackfillJiraProvider(conn);
 
         Seed(conn);
-        SetVersion(conn, 8);
+        SetVersion(conn, 9);
     }
 
     /// <summary>Current stored schema version, or 0 if none recorded yet (fresh DB).</summary>
