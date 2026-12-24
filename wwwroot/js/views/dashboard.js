@@ -25,6 +25,12 @@ window.Views.dashboard = (function () {
   // One hue per automation category (agents / skills / MCP servers / hooks).
   const EXT_COLORS = { agent: '#2a78d6', skill: '#1baf7a', mcp: '#eda100', hook: '#4a3aa7' };
 
+  const TOP_NOTES = {
+    tokens: 'Sub-agents excluded. ',
+    sessions: '',
+    cost: 'Estimated at API list prices, sub-agents included; not your subscription bill. '
+  };
+
   let charts = [];
   let topMetric = 'tokens';
   let nonTicketMetric = 'tokens';
@@ -120,9 +126,10 @@ window.Views.dashboard = (function () {
           <span style="float:right">
             <button class="btn btn-small ${topMetric === 'tokens' ? 'active btn-primary' : ''}" onclick="Views.dashboard.setMetric('tokens')">tokens</button>
             <button class="btn btn-small ${topMetric === 'sessions' ? 'active btn-primary' : ''}" onclick="Views.dashboard.setMetric('sessions')">sessions</button>
+            <button class="btn btn-small ${topMetric === 'cost' ? 'active btn-primary' : ''}" title="Estimated cost" onclick="Views.dashboard.setMetric('cost')">$</button>
           </span></h2>
           <div class="chart-box"><canvas id="ch-top"></canvas></div>
-          <div class="footnote">Multi-ticket sessions count fully against each linked ticket.</div></div>
+          <div class="footnote">${TOP_NOTES[topMetric]}Multi-ticket sessions count fully against each linked ticket.</div></div>
         <div class="panel"><h2>Non-ticket sessions
           <span style="float:right">
             <button class="btn btn-small ${nonTicketMetric === 'tokens' ? 'active btn-primary' : ''}" onclick="Views.dashboard.setNonTicketMetric('tokens')">tokens</button>
@@ -278,12 +285,24 @@ window.Views.dashboard = (function () {
     });
 
     const metric = topMetric;
+    const byCost = metric === 'cost';
+    const top = (byCost ? s.topTicketsByCost : s.topTickets) || [];
+    const fmtTop = v => byCost ? App.fmtMoney(v) : App.fmtNum(v);
+    const topTooltip = ctx => {
+      if (!byCost) return `${metric}: ${fmtTop(ctx.raw)}`;
+      const t = top[ctx.dataIndex];
+      const lines = [fmtTop(t.cost), `main ${fmtTop(t.mainCost)} · sub-agents ${fmtTop(t.agentCost)}`];
+      if (t.legacySessions) {
+        lines.push(`includes ${t.legacySessions} session${t.legacySessions === 1 ? '' : 's'} priced from old counts, likely too high`);
+      }
+      return lines;
+    };
     makeChart('ch-top', {
       type: 'bar',
       data: {
-        labels: s.topTickets.map(t => t.key),
+        labels: top.map(t => t.key),
         datasets: [{
-          data: s.topTickets.map(t => t[metric]),
+          data: top.map(t => t[metric]),
           backgroundColor: BLUE,
           borderRadius: 4,
           maxBarThickness: 18
@@ -294,10 +313,10 @@ window.Views.dashboard = (function () {
         maintainAspectRatio: false,
         plugins: {
           legend: { display: false },
-          tooltip: { callbacks: { label: ctx => `${metric}: ${App.fmtNum(ctx.raw)}` } }
+          tooltip: { callbacks: { label: topTooltip } }
         },
         scales: {
-          x: { grid: { color: GRID }, border: { display: false }, ticks: { color: INK_MUTED, callback: v => App.fmtNum(v) } },
+          x: { grid: { color: GRID }, border: { display: false }, ticks: { color: INK_MUTED, callback: v => byCost ? '$' + v.toLocaleString('en-US') : App.fmtNum(v) } },
           y: { grid: { display: false }, ticks: { color: INK_MUTED } }
         }
       }

@@ -81,7 +81,9 @@ public sealed class ReplyUsageTests : IDisposable
     {
         var main = Write("s1.jsonl", Line("s1", "m1", 50));
         Scan(main);
-        TranscriptScanner.ScanSubagent(_db.Conn, "s1", Write("agent-1.jsonl", Line("other", "a1", 900, sidechain: true)));
+        Directory.CreateDirectory(Path.Combine(_dir, "s1", "subagents"));
+        Write("s1/subagents/agent-1.jsonl", Line("other", "a1", 900, sidechain: true));
+        TranscriptScanner.ScanSubagents(_db.Conn);
         Append(main, Line("s1", "m2", 7));   // forces a recompute after the sub-agent is stored
         Scan(main);
 

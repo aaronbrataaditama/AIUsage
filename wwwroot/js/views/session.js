@@ -1,47 +1,14 @@
 // Session detail page (#session/<id>). Reached by clicking a row on the Sessions list.
 // Data comes from `sessions.detail`, which re-parses the one transcript on demand for the
-// exact per-tool / per-model breakdown the list doesn't store. Cost is derived here from a
-// per-model-version rate table so the $/Mtok footnote lives next to the numbers it explains.
+// exact per-tool / per-model breakdown the list doesn't store. Cost arrives already worked out
+// (Pricing/ModelRates.cs holds the only price table).
 window.Views = window.Views || {};
 window.Views.session = (function () {
-  // $ per million tokens — Anthropic public list prices, checked 2026-09-09. Keyed by family,
-  // then by the lowest model version that price applies to (descending): Anthropic re-prices
-  // within a family (Opus went 15/75 → 5/25 at 4.5, Sonnet 3/15 → 2/10 at 5), so a family-only
-  // lookup mis-costs older transcripts — and this app scans years of them.
-  // Cache-write is 1.25× input and cache-read 0.1× input everywhere except Fable/Mythos 5.1 (0.025×).
-  const RATES = {
-    fable:  [[5.1, { in: 10,   out: 50,   cacheWrite: 12.5,  cacheRead: 0.25 }],
-             [0,   { in: 10,   out: 50,   cacheWrite: 12.5,  cacheRead: 1.0  }]],
-    opus:   [[4.5, { in: 5,    out: 25,   cacheWrite: 6.25,  cacheRead: 0.5  }],
-             [0,   { in: 15,   out: 75,   cacheWrite: 18.75, cacheRead: 1.5  }]],
-    sonnet: [[5,   { in: 2,    out: 10,   cacheWrite: 2.5,   cacheRead: 0.2  }],
-             [0,   { in: 3,    out: 15,   cacheWrite: 3.75,  cacheRead: 0.3  }]],
-    haiku:  [[4.5, { in: 1,    out: 5,    cacheWrite: 1.25,  cacheRead: 0.1  }],
-             [3.5, { in: 0.8,  out: 4,    cacheWrite: 1.0,   cacheRead: 0.08 }],
-             [0,   { in: 0.25, out: 1.25, cacheWrite: 0.3,   cacheRead: 0.03 }]]
-  };
-  const FREE = { in: 0, out: 0, cacheWrite: 0, cacheRead: 0 };
   const REVIEW = { pending: 'needs review', linked: 'linked', not_ticket_related: 'not ticket-related' };
   // Distinct colours for the tool-mix segments (one per tool, in count order).
   const TOOL_COLORS = ['#4f6df5', '#9bb0f8', '#c86b9b', '#2e9e5b', '#d9822b', '#7c6cd6', '#38b2b2', '#c3c9d6'];
 
-  // Model id → its rate row. Transcripts carry two id shapes — `claude-opus-4-8` and the older
-  // `claude-3-5-haiku-20241022` — so the version is read as the first two numeric groups after
-  // dropping any trailing yyyymmdd stamp, which lands on 4.8 / 3.5 for both. An id with no
-  // digits (a bare `opus` alias, or a missing model) prices as the newest tier in its family.
-  function rateFor(model) {
-    const m = (model || '').toLowerCase();
-    if (m.includes('synthetic')) return FREE; // Claude Code's placeholder turn — no API call, no cost
-    const fam = m.includes('haiku') ? 'haiku'
-      : m.includes('sonnet') ? 'sonnet'
-      : (m.includes('fable') || m.includes('mythos')) ? 'fable'
-      : 'opus'; // unrecognised ids price as current Opus
-    const nums = m.replace(/-\d{8}$/, '').match(/\d+/g) || [];
-    const ver = nums.length ? parseFloat(nums[0] + '.' + (nums[1] || 0)) : Infinity;
-    return RATES[fam].find(([min]) => ver >= min)[1];
-  }
   function shortModel(m) { return (m || '').replace(/^claude-/, '') || 'unknown'; }
-  function money(n) { return '$' + (n || 0).toFixed(2); }
   function pct(n) { return (100 * (n || 0)).toFixed(0) + '%'; }
   function fmtDur(ms) {
     if (!ms || ms < 0) return '0m';
@@ -114,44 +81,32 @@ window.Views.session = (function () {
   }
 
   function costCard(d) {
-    // Sum cost per model family; fall back to the primary model's rates if there's no per-model split.
-    let input = 0, output = 0, cacheWrite = 0, cacheRead = 0;
-    const models = (d.models && d.models.length)
-      ? d.models
-      : [{ model: d.model, input: d.inputTokens, output: d.outputTokens, cacheCreation: d.cacheCreationTokens, cacheRead: d.cacheReadTokens }];
-    for (const m of models) {
-      const r = rateFor(m.model);
-      input += (m.input || 0) * r.in / 1e6;
-      output += (m.output || 0) * r.out / 1e6;
-      cacheWrite += (m.cacheCreation || 0) * r.cacheWrite / 1e6;
-      cacheRead += (m.cacheRead || 0) * r.cacheRead / 1e6;
-    }
-    const total = input + output + cacheWrite + cacheRead;
+    const c = d.cost, r = c.rate;
     const cacheDenom = (d.cacheReadTokens || 0) + (d.cacheCreationTokens || 0);
     const cacheHit = cacheDenom ? (d.cacheReadTokens || 0) / cacheDenom : 0;
-    const t = total || 1;
-    const r = rateFor(d.model);
+    const t = c.total || 1;
 
     const bar = (label, cls, cost) => `
       <div class="cost-row">
         <span class="cost-label">${label}</span>
         <span class="cost-track"><span class="cost-fill ${cls}" style="width:${(100 * cost / t).toFixed(2)}%"></span></span>
-        <span class="cost-amt">${money(cost)} · ${pct(cost / t)}</span>
+        <span class="cost-amt">${App.fmtMoney(cost)} · ${pct(cost / t)}</span>
       </div>`;
 
     return `<h2>Token cost</h2>
-      ${kv('Est. cost', money(total))}
+      ${kv('Est. cost', App.fmtMoney(c.total))}
       ${kv('Cache hit', pct(cacheHit))}
-      ${kv('Output share', pct(output / t) + ' of cost')}
+      ${kv('Output share', pct(c.output / t) + ' of cost')}
       <div class="cost-bars">
-        ${bar('Cache read', 'cr', cacheRead)}
-        ${bar('Cache write', 'cw', cacheWrite)}
-        ${bar('Output', 'out', output)}
-        ${bar('Input', 'in', input)}
+        ${bar('Cache read', 'cr', c.cacheRead)}
+        ${bar('Cache write', 'cw', c.cacheWrite)}
+        ${bar('Output', 'out', c.output)}
+        ${bar('Input', 'in', c.input)}
+        ${c.agents ? bar('Sub-agents', 'agents', c.agents) : ''}
       </div>
       <div class="footnote">Cache-read is billed ~0.1×, so a huge token count is the cheapest part — cost concentrates
-        in cache-write (loaded context) + output. Rates $/Mtok for ${App.esc(shortModel(d.model))}:
-        in ${r.in} · out ${r.out} · cache-write ${r.cacheWrite} · cache-read ${r.cacheRead}.</div>`;
+        in cache-write (loaded context) + output. Estimated at API list prices. Rates $/Mtok for ${App.esc(shortModel(d.model))}:
+        in ${r.input} · out ${r.output} · cache-write ${r.cacheWrite5m} (5m) / ${r.cacheWrite1h} (1h) · cache-read ${r.cacheRead}.</div>`;
   }
 
   function overviewCard(d) {

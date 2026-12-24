@@ -47,14 +47,11 @@ public sealed class TranscriptScanner
         if (replyBackfill && BackfillReplies(conn, aggregator))
             SettingsStore.Set("replyusage_backfill_pending", null); // done — clear the flag
 
-        var projectDirs = SettingsStore.ScanRoots()
-            .Where(Directory.Exists)
-            .SelectMany(Directory.EnumerateDirectories)
-            .ToList();
-
         // Oldest first: a forked session's transcript repeats the original's replies, and whichever
         // is stored first owns them.
-        var transcripts = projectDirs
+        var transcripts = SettingsStore.ScanRoots()
+            .Where(Directory.Exists)
+            .SelectMany(Directory.EnumerateDirectories)
             .SelectMany(dir => Directory.EnumerateFiles(dir, "*.jsonl", SearchOption.TopDirectoryOnly))
             .OrderBy(File.GetCreationTimeUtc);
 
@@ -73,7 +70,7 @@ public sealed class TranscriptScanner
         }
 
         // After the sessions, so a sub-agent's parent row exists.
-        ScanSubagents(conn, projectDirs);
+        ScanSubagents(conn);
 
         if (toolUsageBackfill)
         {
@@ -111,7 +108,7 @@ public sealed class TranscriptScanner
 
     /// <summary>Read whatever a sub-agent transcript has gained. Its replies belong to the session it
     /// was launched from; they count towards cost, not towards the session's token totals.</summary>
-    internal static FileScan ScanSubagent(SqliteConnection conn, string sessionId, string file) =>
+    private static FileScan ScanSubagent(SqliteConnection conn, string sessionId, string file) =>
         ScanFile(conn, file, (lines, _) => ReplyUsageRepo.Upsert(
             conn, sessionId, file, isSubagent: true, SessionAggregator.ReadReplies(lines).Values));
 
@@ -169,17 +166,17 @@ public sealed class TranscriptScanner
         return state is null ? FileScan.New : FileScan.Updated;
     }
 
-    /// <summary>Scan the sub-agent transcripts of every known session: Claude Code writes them to
+    /// <summary>Scan the sub-agent transcripts of every stored session: Claude Code writes them to
     /// <c>agent-*.jsonl</c> anywhere under a folder named after the session, beside its transcript.
-    /// One whose session isn't stored is left for a later scan. <c>backfill_from</c> decides which
-    /// sessions are stored, so it isn't applied again to their sub-agents.</summary>
-    private static void ScanSubagents(SqliteConnection conn, IEnumerable<string> projectDirs)
+    /// Goes by the stored sessions rather than the scan folders or <c>backfill_from</c>, so a session
+    /// that is counted always has its sub-agents counted too.</summary>
+    internal static void ScanSubagents(SqliteConnection conn)
     {
-        var known = Rows.Query(conn, "SELECT id FROM Sessions").Select(r => (string)r["id"]!).ToHashSet();
-        foreach (var sessionDir in projectDirs.SelectMany(Directory.EnumerateDirectories))
+        foreach (var row in Rows.Query(conn, "SELECT id, file_path FROM Sessions"))
         {
-            var sessionId = Path.GetFileName(sessionDir);
-            if (!known.Contains(sessionId)) continue;
+            var sessionId = (string)row["id"]!;
+            var sessionDir = Path.Combine(Path.GetDirectoryName((string)row["file_path"]!) ?? "", sessionId);
+            if (!Directory.Exists(sessionDir)) continue;
             foreach (var file in Directory
                          .EnumerateFiles(sessionDir, "agent-*.jsonl", SearchOption.AllDirectories)
                          .OrderBy(File.GetCreationTimeUtc))
