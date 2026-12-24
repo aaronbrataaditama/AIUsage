@@ -1,3 +1,6 @@
+using AIUsage.Data.Repositories;
+using AIUsage.Scanner;
+using AIUsage.Settings;
 using Microsoft.Data.Sqlite;
 
 namespace AIUsage.Data;
@@ -170,8 +173,11 @@ public static class Migrations
         if (oldVersion is > 0 and < 8)
             BackfillJiraProvider(conn);
 
+        if (oldVersion is > 0 and < 10)
+            ReinferStoredLinks(conn);
+
         Seed(conn);
-        SetVersion(conn, 9);
+        SetVersion(conn, 10);
     }
 
     /// <summary>Current stored schema version, or 0 if none recorded yet (fresh DB).</summary>
@@ -194,6 +200,43 @@ public static class Migrations
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE Tickets SET provider = 'jira' WHERE provider IS NULL AND last_synced IS NOT NULL";
         cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>
+    /// v10: apply the newer inference rules to sessions already scanned — link those whose title
+    /// starts with a ClickUp id, and drop automatic links to things that aren't tickets (UTF-8,
+    /// SHA-256). Runs once rather than on every scan, so a link the user removes stays removed.
+    /// Manual and confirmed links are left alone. A session marked not ticket-related whose title
+    /// starts with a ClickUp id is linked and unmarked: it was dismissed when the app couldn't see
+    /// that id. Dismissing it again afterwards sticks.
+    /// </summary>
+    private static void ReinferStoredLinks(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+
+        foreach (var row in Rows.Query(conn, "SELECT id, title FROM Sessions WHERE title IS NOT NULL"))
+        {
+            if (TicketKeyInferrer.KeyFromTitle(row["title"] as string) is not { } key) continue;
+            var id = (string)row["id"]!;
+            SessionRepo.AddAutoLink(conn, id, key, "title");
+            SessionRepo.SetReviewState(conn, id, "linked");
+        }
+
+        var allowlist = SettingsStore.CombineAllowlist(
+            Rows.Query(conn, "SELECT value FROM Settings WHERE key = 'project_key_allowlist'")
+                .FirstOrDefault()?["value"] as string, null);
+        foreach (var row in Rows.Query(conn, "SELECT DISTINCT ticket_key AS k FROM SessionTicketLinks WHERE source = 'auto'"))
+        {
+            var key = (string)row["k"]!;
+            if (!TicketKeyInferrer.IsKnownNonTicket(key) || allowlist.Contains(TicketKey.ProjectOf(key)!)) continue;
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM SessionTicketLinks WHERE source = 'auto' AND ticket_key = $k";
+            cmd.Parameters.AddWithValue("$k", key);
+            cmd.ExecuteNonQuery();
+        }
+        SessionRepo.CleanUpAfterUnlinking(conn);
+
+        tx.Commit();
     }
 
     private static void SetSetting(SqliteConnection conn, string key, string value)

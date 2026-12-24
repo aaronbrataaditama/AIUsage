@@ -22,6 +22,13 @@ Anthropic's pricing page on 2026-12-24: Opus 5.5+, Fable 5.2, Haiku 5.5 with its
 cheaper Sonnet 5.5+ cache reads, and 1-hour cache writes at their own rate. Fast mode, batch and
 data-residency pricing are not modelled.
 
+Seeing the `$` view exposed bad links: "UTF-8" topped the chart because anything shaped like a JIRA key
+in a prompt became a ticket, while sessions titled with their real ClickUp id weren't linked. A
+ClickUp id at the start of a session title is now linked (source `title`), and known lookalikes
+(UTF, SHA, ISO, CVE, CWE, RFC, AES, RSA, line ranges like L106-118) are ignored unless the allowlist
+names them. Schema **v10** applies both to stored sessions once; manual/confirmed links are kept. Sessions
+marked not ticket-related whose title starts with a ClickUp id are linked and unmarked in that same pass.
+
 Verified by scanning a copy of the dev DB: reply count, in+out tokens and cost matched an independent
 script over the same transcripts exactly, and a second scan changed nothing.
 

@@ -243,4 +243,12 @@ public class SessionAggregatorTests
     {
         Assert.Equal(expected, SessionAggregator.ContextWindow(model));
     }
+
+    [Fact]
+    public void Aggregate_links_the_clickup_id_a_title_starts_with()
+    {
+        var agg = Aggregate(["""{"sessionId":"s1","type":"custom-title","customTitle":"86b1abcde Fix the login page"}"""])["s1"];
+
+        Assert.Equal("title", agg.TicketKeys["86b1abcde"]);
+    }
 }

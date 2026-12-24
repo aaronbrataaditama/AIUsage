@@ -50,7 +50,7 @@ public sealed class SessionAggregate
     /// of these; the scanner stores them as <c>ReplyUsage</c> rows.</summary>
     public Dictionary<string, Reply> Replies { get; } = [];
 
-    /// <summary>key → inferred_from (branch|cwd|prompt_text), highest-priority source wins.</summary>
+    /// <summary>key → inferred_from (branch|cwd|title|prompt_text), highest-priority source wins.</summary>
     public Dictionary<string, string> TicketKeys { get; } = [];
 }
 
@@ -63,7 +63,7 @@ public sealed class SessionAggregate
 public sealed class SessionAggregator(TicketKeyInferrer inferrer)
 {
     private static int SourcePriority(string source) =>
-        source switch { "branch" => 0, "cwd" => 1, _ => 2 };
+        source switch { "branch" => 0, "cwd" => 1, "title" => 2, _ => 3 };
 
     public Dictionary<string, SessionAggregate> Aggregate(IEnumerable<string> lines, string filePath)
     {
@@ -88,6 +88,8 @@ public sealed class SessionAggregator(TicketKeyInferrer inferrer)
             if (inferrer.IsRealBranch(agg.GitBranch))
                 AddKeys(agg, inferrer.Extract(agg.GitBranch), "branch");
             AddKeys(agg, inferrer.Extract(agg.ProjectDir), "cwd");
+            if (TicketKeyInferrer.KeyFromTitle(agg.Title) is { } titleKey)
+                AddKeys(agg, [titleKey], "title");
 
             foreach (var reply in agg.Replies.Values)
             {

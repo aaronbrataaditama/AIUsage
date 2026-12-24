@@ -197,6 +197,24 @@ public static class SessionRepo
         cmd.ExecuteNonQuery();
     }
 
+    /// <summary>After a bulk removal of links: put sessions left without one back in the review queue,
+    /// and drop tickets nothing refers to any more (unless they were fetched from a tracker).</summary>
+    public static void CleanUpAfterUnlinking(SqliteConnection conn)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE Sessions SET review_state = 'pending'
+            WHERE review_state = 'linked'
+              AND NOT EXISTS (SELECT 1 FROM SessionTicketLinks l WHERE l.session_id = Sessions.id);
+
+            DELETE FROM Tickets
+            WHERE last_synced IS NULL AND fetch_failed = 0
+              AND NOT EXISTS (SELECT 1 FROM SessionTicketLinks l WHERE l.ticket_key = Tickets.key)
+              AND NOT EXISTS (SELECT 1 FROM ManualEntries m WHERE m.ticket_key = Tickets.key);
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
     public static void SetReviewState(SqliteConnection conn, string sessionId, string state)
     {
         using var cmd = conn.CreateCommand();
