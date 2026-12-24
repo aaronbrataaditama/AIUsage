@@ -1,4 +1,5 @@
 using AIUsage.Data;
+using AIUsage.Pricing;
 
 namespace AIUsage.Bridge.Handlers;
 
@@ -87,7 +88,7 @@ public static class StatsHandlers
         router.Register("stats.dashboard", _ =>
         {
             object tiles, weekly, tokensWeekly, modelWeekly, activity, topTickets, typeMatrix;
-            object nonTicketProjects;
+            object nonTicketProjects, topTicketsByCost;
             object agentUsage, skillUsage, mcpUsage, hookUsage;
 
             using (var conn = Db.Open())
@@ -175,6 +176,9 @@ public static class StatsHandlers
                     LIMIT 10
                     """);
 
+                // Its own top 10: the costliest tickets needn't be the ones with the most tokens.
+                topTicketsByCost = CostQueries.TopTickets(conn);
+
                 nonTicketProjects = Rows.Query(conn, NonTicketProjectsSql);
 
                 typeMatrix = Rows.Query(conn, $"""
@@ -188,7 +192,7 @@ public static class StatsHandlers
 
             return Task.FromResult<object?>(new
             {
-                tiles, weekly, tokensWeekly, modelWeekly, activity, topTickets, nonTicketProjects, typeMatrix,
+                tiles, weekly, tokensWeekly, modelWeekly, activity, topTickets, topTicketsByCost, nonTicketProjects, typeMatrix,
                 agentUsage, skillUsage, mcpUsage, hookUsage
             });
         });

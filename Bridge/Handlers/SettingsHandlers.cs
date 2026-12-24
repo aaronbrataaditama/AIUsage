@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AIUsage.Data;
+using AIUsage.Data.Repositories;
 using AIUsage.Jira;
 using AIUsage.Settings;
 using Microsoft.Data.Sqlite;
@@ -200,21 +201,13 @@ public static partial class SettingsHandlers
                 DELETE FROM SessionTicketLinks
                 WHERE source = 'auto'
                   AND instr(ticket_key, '-') > 0
-                  AND substr(ticket_key, 1, instr(ticket_key, '-') - 1) NOT IN ({placeholders});
-
-                UPDATE Sessions SET review_state = 'pending'
-                WHERE review_state = 'linked'
-                  AND NOT EXISTS (SELECT 1 FROM SessionTicketLinks l WHERE l.session_id = Sessions.id);
-
-                DELETE FROM Tickets
-                WHERE last_synced IS NULL AND fetch_failed = 0
-                  AND NOT EXISTS (SELECT 1 FROM SessionTicketLinks l WHERE l.ticket_key = Tickets.key)
-                  AND NOT EXISTS (SELECT 1 FROM ManualEntries m WHERE m.ticket_key = Tickets.key);
+                  AND substr(ticket_key, 1, instr(ticket_key, '-') - 1) NOT IN ({placeholders})
                 """;
             for (var i = 0; i < allowed.Count; i++)
                 cmd.Parameters.AddWithValue($"$p{i}", allowed.ElementAt(i));
             cmd.ExecuteNonQuery();
         }
+        SessionRepo.CleanUpAfterUnlinking(conn);
         tx.Commit();
     }
 }

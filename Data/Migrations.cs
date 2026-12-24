@@ -1,3 +1,6 @@
+using AIUsage.Data.Repositories;
+using AIUsage.Scanner;
+using AIUsage.Settings;
 using Microsoft.Data.Sqlite;
 
 namespace AIUsage.Data;
@@ -97,6 +100,24 @@ public static class Migrations
                 PRIMARY KEY (session_id, day)
             );
 
+            -- One row per billed assistant reply (v9), sub-agent replies included, keyed by the API
+            -- message id. Transcripts repeat a reply's usage on several lines and copy replies when a
+            -- session is forked, so this key is what makes each one count once. The token columns in
+            -- Sessions and the buckets in SessionDailyTokens are derived from the is_subagent = 0 rows.
+            CREATE TABLE IF NOT EXISTS ReplyUsage (
+                message_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES Sessions(id) ON DELETE CASCADE,
+                file_path TEXT NOT NULL,
+                is_subagent INTEGER NOT NULL DEFAULT 0,
+                model TEXT,
+                day TEXT,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_write_5m INTEGER NOT NULL DEFAULT 0,
+                cache_write_1h INTEGER NOT NULL DEFAULT 0,
+                cache_read INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE TABLE IF NOT EXISTS ManualEntries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ticket_key TEXT NOT NULL,
@@ -117,6 +138,8 @@ public static class Migrations
             CREATE INDEX IF NOT EXISTS idx_sessions_started ON Sessions(started_at);
             CREATE INDEX IF NOT EXISTS idx_toolusage_cat ON ToolUsage(category, name);
             CREATE INDEX IF NOT EXISTS idx_dailytokens_day ON SessionDailyTokens(day);
+            CREATE INDEX IF NOT EXISTS idx_replyusage_session ON ReplyUsage(session_id);
+            CREATE INDEX IF NOT EXISTS idx_replyusage_file ON ReplyUsage(file_path);
             """;
         cmd.ExecuteNonQuery();
 
@@ -127,11 +150,11 @@ public static class Migrations
         if (oldVersion is > 0 and < 6 && HasSessions(conn))
             SetSetting(conn, "toolusage_backfill_pending", "1");
 
-        // Same story for SessionDailyTokens in v7: the incremental scanner only buckets lines it
-        // reads from here on, so already-scanned transcripts need one full re-parse to get their
-        // per-day rows.
-        if (oldVersion is > 0 and < 7 && HasSessions(conn))
-            SetSetting(conn, "dailytokens_backfill_pending", "1");
+        // Same story for ReplyUsage in v9: already-scanned transcripts need one full re-read to get
+        // their replies. That also corrects their token totals, which counted a reply once per
+        // transcript line, and rebuilds SessionDailyTokens, so it replaces the v7 backfill.
+        if (oldVersion is > 0 and < 9 && HasSessions(conn))
+            SetSetting(conn, "replyusage_backfill_pending", "1");
 
         AddColumnIfMissing(conn, "Sessions", "title_is_custom", "INTEGER NOT NULL DEFAULT 0");
         AddColumnIfMissing(conn, "Tickets", "project", "TEXT");
@@ -150,8 +173,11 @@ public static class Migrations
         if (oldVersion is > 0 and < 8)
             BackfillJiraProvider(conn);
 
+        if (oldVersion is > 0 and < 10)
+            ReinferStoredLinks(conn);
+
         Seed(conn);
-        SetVersion(conn, 8);
+        SetVersion(conn, 10);
     }
 
     /// <summary>Current stored schema version, or 0 if none recorded yet (fresh DB).</summary>
@@ -174,6 +200,43 @@ public static class Migrations
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "UPDATE Tickets SET provider = 'jira' WHERE provider IS NULL AND last_synced IS NOT NULL";
         cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>
+    /// v10: apply the newer inference rules to sessions already scanned — link those whose title
+    /// starts with a ClickUp id, and drop automatic links to things that aren't tickets (UTF-8,
+    /// SHA-256). Runs once rather than on every scan, so a link the user removes stays removed.
+    /// Manual and confirmed links are left alone. A session marked not ticket-related whose title
+    /// starts with a ClickUp id is linked and unmarked: it was dismissed when the app couldn't see
+    /// that id. Dismissing it again afterwards sticks.
+    /// </summary>
+    private static void ReinferStoredLinks(SqliteConnection conn)
+    {
+        using var tx = conn.BeginTransaction();
+
+        foreach (var row in Rows.Query(conn, "SELECT id, title FROM Sessions WHERE title IS NOT NULL"))
+        {
+            if (TicketKeyInferrer.KeyFromTitle(row["title"] as string) is not { } key) continue;
+            var id = (string)row["id"]!;
+            SessionRepo.AddAutoLink(conn, id, key, "title");
+            SessionRepo.SetReviewState(conn, id, "linked");
+        }
+
+        var allowlist = SettingsStore.CombineAllowlist(
+            Rows.Query(conn, "SELECT value FROM Settings WHERE key = 'project_key_allowlist'")
+                .FirstOrDefault()?["value"] as string, null);
+        foreach (var row in Rows.Query(conn, "SELECT DISTINCT ticket_key AS k FROM SessionTicketLinks WHERE source = 'auto'"))
+        {
+            var key = (string)row["k"]!;
+            if (!TicketKeyInferrer.IsKnownNonTicket(key) || allowlist.Contains(TicketKey.ProjectOf(key)!)) continue;
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM SessionTicketLinks WHERE source = 'auto' AND ticket_key = $k";
+            cmd.Parameters.AddWithValue("$k", key);
+            cmd.ExecuteNonQuery();
+        }
+        SessionRepo.CleanUpAfterUnlinking(conn);
+
+        tx.Commit();
     }
 
     private static void SetSetting(SqliteConnection conn, string key, string value)

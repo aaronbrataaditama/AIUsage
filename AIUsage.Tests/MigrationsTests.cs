@@ -9,7 +9,7 @@ public class MigrationsTests
     public void Run_stamps_the_current_schema_version()
     {
         using var db = new TestDb();
-        Assert.Equal(8, db.Scalar<int>("SELECT version FROM SchemaVersion"));
+        Assert.Equal(10, db.Scalar<int>("SELECT version FROM SchemaVersion"));
     }
 
     [Fact]
@@ -26,6 +26,7 @@ public class MigrationsTests
     [InlineData("SessionTicketLinks")]
     [InlineData("ToolUsage")]
     [InlineData("SessionDailyTokens")]
+    [InlineData("ReplyUsage")]
     [InlineData("ManualEntries")]
     [InlineData("Settings")]
     [InlineData("ActivityCategories")]
@@ -57,7 +58,7 @@ public class MigrationsTests
         Migrations.Run(db.Conn);
         Migrations.Run(db.Conn);
 
-        Assert.Equal(8, db.Scalar<int>("SELECT version FROM SchemaVersion"));
+        Assert.Equal(10, db.Scalar<int>("SELECT version FROM SchemaVersion"));
         Assert.Equal(1, db.Scalar<long>("SELECT COUNT(*) FROM SchemaVersion"));
         Assert.Equal(7, db.Scalar<long>("SELECT COUNT(*) FROM ActivityCategories"));
     }
@@ -73,24 +74,24 @@ public class MigrationsTests
     }
 
     [Fact]
-    public void Run_on_a_fresh_db_does_not_flag_a_dailytokens_backfill()
+    public void Run_on_a_fresh_db_does_not_flag_a_replyusage_backfill()
     {
         using var db = new TestDb();
         Assert.Null(db.Scalar<string>(
-            "SELECT value FROM Settings WHERE key='dailytokens_backfill_pending'"));
+            "SELECT value FROM Settings WHERE key='replyusage_backfill_pending'"));
     }
 
     [Fact]
-    public void Run_flags_a_dailytokens_backfill_when_upgrading_a_db_that_has_sessions()
+    public void Run_flags_a_replyusage_backfill_when_upgrading_a_db_that_has_sessions()
     {
         using var db = new TestDb();
         db.Exec("INSERT INTO Sessions(id, file_path) VALUES ('s1', '/f.jsonl')");
-        db.Exec("UPDATE SchemaVersion SET version = 6");   // pretend this DB predates v7
+        db.Exec("UPDATE SchemaVersion SET version = 8");   // pretend this DB predates v9
 
         Migrations.Run(db.Conn);
 
         Assert.Equal("1", db.Scalar<string>(
-            "SELECT value FROM Settings WHERE key='dailytokens_backfill_pending'"));
+            "SELECT value FROM Settings WHERE key='replyusage_backfill_pending'"));
     }
 
     [Fact]
@@ -105,5 +106,37 @@ public class MigrationsTests
 
         Assert.Equal("jira", db.Scalar<string>("SELECT provider FROM Tickets WHERE key='ABC-1'"));
         Assert.Null(db.Scalar<string>("SELECT provider FROM Tickets WHERE key='ABC-2'"));
+    }
+
+    [Fact]
+    public void Run_reinfers_links_of_stored_sessions_once_on_upgrade()
+    {
+        using var db = new TestDb();
+        db.Exec("""
+            INSERT INTO Sessions(id, file_path, title, review_state) VALUES
+                ('titled', '/a', '86b1abcde Fix the login page', 'linked'),
+                ('noise', '/b', 'Encoding fix', 'linked'),
+                ('dismissed', '/c', '86b1abcde Other', 'not_ticket_related'),
+                ('unrelated', '/d', 'Lunch ideas', 'not_ticket_related');
+            INSERT INTO Tickets(key) VALUES ('UTF-8'), ('SHA-256');
+            INSERT INTO SessionTicketLinks(session_id, ticket_key, source) VALUES
+                ('titled', 'UTF-8', 'auto'), ('noise', 'UTF-8', 'auto'), ('titled', 'SHA-256', 'manual');
+            UPDATE SchemaVersion SET version = 9;
+            """);
+
+        Migrations.Run(db.Conn);
+
+        Assert.Equal("dismissed:86b1abcde,titled:86b1abcde,titled:SHA-256", db.Scalar<string>(
+            "SELECT GROUP_CONCAT(x) FROM (SELECT session_id || ':' || ticket_key AS x FROM SessionTicketLinks ORDER BY x)"));
+        Assert.Equal("pending", db.Scalar<string>("SELECT review_state FROM Sessions WHERE id='noise'"));
+        Assert.Equal("linked", db.Scalar<string>("SELECT review_state FROM Sessions WHERE id='dismissed'"));
+        Assert.Equal("not_ticket_related", db.Scalar<string>("SELECT review_state FROM Sessions WHERE id='unrelated'"));
+        Assert.Equal(0L, db.Scalar<long>("SELECT COUNT(*) FROM Tickets WHERE key='UTF-8'"));
+
+        db.Exec("DELETE FROM SessionTicketLinks WHERE ticket_key='86b1abcde'");   // the user removes it
+        db.Exec("UPDATE Sessions SET review_state='not_ticket_related' WHERE id='dismissed'");       // and dismisses again
+        Migrations.Run(db.Conn);
+        Assert.Equal(0L, db.Scalar<long>("SELECT COUNT(*) FROM SessionTicketLinks WHERE ticket_key='86b1abcde'"));
+        Assert.Equal("not_ticket_related", db.Scalar<string>("SELECT review_state FROM Sessions WHERE id='dismissed'"));
     }
 }

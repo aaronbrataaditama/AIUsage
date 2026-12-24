@@ -45,7 +45,9 @@ public static class SessionRepo
         cmd.ExecuteNonQuery();
     }
 
-    /// <summary>Insert or accumulate a parsed aggregate into the session row.</summary>
+    /// <summary>Insert a parsed aggregate, or accumulate it into the existing row. Tool and message
+    /// counters are additive; token columns are not touched on an existing row, because
+    /// <see cref="ReplyUsageRepo.RecomputeSession"/> derives them from the stored replies.</summary>
     public static void Upsert(SqliteConnection conn, SessionAggregate a)
     {
         using var cmd = conn.CreateCommand();
@@ -75,10 +77,6 @@ public static class SessionRepo
                     WHEN ended_at IS NULL THEN excluded.ended_at
                     WHEN excluded.ended_at IS NOT NULL AND excluded.ended_at > ended_at THEN excluded.ended_at
                     ELSE ended_at END,
-                input_tokens = input_tokens + excluded.input_tokens,
-                output_tokens = output_tokens + excluded.output_tokens,
-                cache_creation_tokens = cache_creation_tokens + excluded.cache_creation_tokens,
-                cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
                 edit_count = edit_count + excluded.edit_count,
                 write_count = write_count + excluded.write_count,
                 read_count = read_count + excluded.read_count,
@@ -196,6 +194,24 @@ public static class SessionRepo
             """;
         cmd.Parameters.AddWithValue("$sid", sessionId);
         cmd.Parameters.AddWithValue("$key", ticketKey);
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>After a bulk removal of links: put sessions left without one back in the review queue,
+    /// and drop tickets nothing refers to any more (unless they were fetched from a tracker).</summary>
+    public static void CleanUpAfterUnlinking(SqliteConnection conn)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE Sessions SET review_state = 'pending'
+            WHERE review_state = 'linked'
+              AND NOT EXISTS (SELECT 1 FROM SessionTicketLinks l WHERE l.session_id = Sessions.id);
+
+            DELETE FROM Tickets
+            WHERE last_synced IS NULL AND fetch_failed = 0
+              AND NOT EXISTS (SELECT 1 FROM SessionTicketLinks l WHERE l.ticket_key = Tickets.key)
+              AND NOT EXISTS (SELECT 1 FROM ManualEntries m WHERE m.ticket_key = Tickets.key);
+            """;
         cmd.ExecuteNonQuery();
     }
 

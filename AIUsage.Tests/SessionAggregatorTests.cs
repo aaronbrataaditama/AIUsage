@@ -41,46 +41,62 @@ public class SessionAggregatorTests
         Assert.Equal("/repo", agg.ProjectDir);
     }
 
+    /// <summary>One transcript line of an assistant reply.</summary>
+    private static string Line(string messageId, long output, string session = "s1", string model = "claude-opus-5-6",
+        long write = 0, long write1h = 0, string extra = "") =>
+        $$$"""{"sessionId":"{{{session}}}","type":"assistant"{{{extra}}},"timestamp":"2026-07-01T10:00:00Z","message":{"id":"{{{messageId}}}","model":"{{{model}}}","usage":{"input_tokens":10,"output_tokens":{{{output}}},"cache_creation_input_tokens":{{{write}}},"cache_creation":{"ephemeral_1h_input_tokens":{{{write1h}}} } } } }""";
+
     [Fact]
-    public void Aggregate_buckets_tokens_by_the_day_each_message_was_sent()
+    public void Aggregate_counts_a_reply_once_however_many_lines_repeat_it()
     {
-        var lines = new[]
-        {
-            """{"sessionId":"s1","type":"assistant","timestamp":"2026-07-01T10:00:00Z","message":{"usage":{"input_tokens":10,"output_tokens":5}}}""",
-            """{"sessionId":"s1","type":"assistant","timestamp":"2026-07-01T23:00:00Z","message":{"usage":{"input_tokens":1,"output_tokens":1}}}""",
-            """{"sessionId":"s1","type":"assistant","timestamp":"2026-07-04T08:00:00Z","message":{"usage":{"input_tokens":100,"output_tokens":50}}}""",
-        };
+        // Claude Code writes one line per content block, each repeating the reply's usage. An early
+        // line can carry a partial output count, so the largest wins.
+        var agg = Aggregate([Line("m1", 3), Line("m1", 50), Line("m1", 50), Line("m2", 7)])["s1"];
 
-        var agg = Aggregate(lines)["s1"];
-
-        // Day keys are local, so derive the expected ones the same way rather than hard-coding UTC.
-        var d1 = SessionAggregator.LocalDay("2026-07-01T10:00:00Z")!;
-        var d2 = SessionAggregator.LocalDay("2026-07-01T23:00:00Z")!;
-        var d3 = SessionAggregator.LocalDay("2026-07-04T08:00:00Z")!;
-
-        // Whatever the zone, the buckets must always sum back to the flat counters.
-        Assert.Equal(agg.InputTokens + agg.OutputTokens,
-            agg.DailyTokens.Values.Sum(t => t.In + t.Out));
-        Assert.Equal(167, agg.DailyTokens.Values.Sum(t => t.In + t.Out));
-        Assert.Equal(150, agg.DailyTokens[d3].In + agg.DailyTokens[d3].Out);
-        if (d1 == d2)   // same local day: the two messages share one bucket
-            Assert.Equal(17, agg.DailyTokens[d1].In + agg.DailyTokens[d1].Out);
-        Assert.Equal(d1 == d2 ? 2 : 3, agg.DailyTokens.Count);
+        Assert.Equal(2, agg.Replies.Count);
+        Assert.Equal(20, agg.InputTokens);
+        Assert.Equal(57, agg.OutputTokens);
     }
 
     [Fact]
-    public void Aggregate_makes_no_bucket_for_a_message_with_no_timestamp_or_no_tokens()
+    public void Aggregate_keeps_each_replys_model_day_and_cache_write_split()
     {
-        var lines = new[]
+        var agg = Aggregate([
+            Line("m1", 1, model: "claude-opus-5-6", write: 100, write1h: 80),
+            Line("m2", 1, model: "claude-sonnet-5-5")])["s1"];
+
+        Assert.Equal("claude-opus-5-6", agg.Replies["m1"].Model);
+        Assert.Equal("claude-sonnet-5-5", agg.Replies["m2"].Model);
+        Assert.Equal((20, 80), (agg.Replies["m1"].CacheWrite5m, agg.Replies["m1"].CacheWrite1h));
+        Assert.Equal(100, agg.CacheCreationTokens);
+        Assert.Equal(SessionAggregator.LocalDay("2026-07-01T10:00:00Z"), agg.Replies["m1"].Day);
+    }
+
+    [Fact]
+    public void ReadReplies_accepts_the_sidechain_lines_a_subagent_transcript_is_made_of()
+    {
+        var replies = SessionAggregator.ReadReplies([
+            Line("a1", 5, extra: ",\"isSidechain\":true"), Line("a1", 5, extra: ",\"isSidechain\":true"), "not json"]);
+
+        Assert.Equal(5, Assert.Single(replies).Value.Output);
+    }
+
+    [Fact]
+    public void ReadDetail_counts_each_reply_once()
+    {
+        var path = Path.GetTempFileName();
+        try
         {
-            """{"sessionId":"s1","type":"assistant","message":{"usage":{"input_tokens":9,"output_tokens":1}}}""",
-            """{"sessionId":"s1","type":"assistant","timestamp":"2026-07-01T10:00:00Z","message":{"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":500}}}""",
-        };
+            File.WriteAllLines(path, [Line("m1", 50), Line("m1", 50), Line("m2", 7, model: "claude-sonnet-5-5")]);
 
-        var agg = Aggregate(lines)["s1"];
+            var d = SessionAggregator.ReadDetail(path, "s1");
 
-        Assert.Empty(agg.DailyTokens);
-        Assert.Equal(9, agg.InputTokens);   // still counted in the flat totals
+            Assert.Equal(2, d.ReplyCount);
+            Assert.Equal(57, d.OutputTokens);
+            Assert.Equal(50, d.Models["claude-opus-5-6"].Output);
+            Assert.Equal(7, d.Models["claude-sonnet-5-5"].Output);
+        }
+        finally { File.Delete(path); }
     }
 
     [Fact]
@@ -226,5 +242,13 @@ public class SessionAggregatorTests
     public void ContextWindow_is_200k_only_for_haiku(string? model, long expected)
     {
         Assert.Equal(expected, SessionAggregator.ContextWindow(model));
+    }
+
+    [Fact]
+    public void Aggregate_links_the_clickup_id_a_title_starts_with()
+    {
+        var agg = Aggregate(["""{"sessionId":"s1","type":"custom-title","customTitle":"86b1abcde Fix the login page"}"""])["s1"];
+
+        Assert.Equal("title", agg.TicketKeys["86b1abcde"]);
     }
 }

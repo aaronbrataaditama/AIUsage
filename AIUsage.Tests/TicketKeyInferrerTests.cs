@@ -95,4 +95,28 @@ public class TicketKeyInferrerTests
         var inf = new TicketKeyInferrer(["SFTY"], clickUpNative: true);
         Assert.Equal(["86b1abcde"], inf.Extract("86b1abcde and QS-1").ToList());
     }
+
+    [Theory]
+    [InlineData("86b1abcde Fix the login page", "86b1abcde")]
+    [InlineData("14abcde90fg", "14abcde90fg")]
+    [InlineData("a12b3c Export to PDF", "a12b3c")]
+    [InlineData("phase2 plan", null)]
+    [InlineData("base64 bug", null)]
+    [InlineData("log4net upgrade", null)]
+    [InlineData("123456 rows imported", null)]
+    [InlineData("Fix 86b1abcde", null)]              // only at the start
+    [InlineData("86b1abcde-notes", null)]
+    [InlineData("Library update", null)]
+    [InlineData(null, null)]
+    public void KeyFromTitle_reads_a_leading_clickup_id(string? title, string? expected) =>
+        Assert.Equal(expected, TicketKeyInferrer.KeyFromTitle(title));
+
+    [Fact]
+    public void Extract_ignores_known_non_tickets_unless_the_allowlist_names_them()
+    {
+        const string Text = "UTF-8 SHA-256 ISO-8601 CVE-2024-12345 L106-118 ABC-1";
+
+        Assert.Equal(["ABC-1"], WithAllowlist().Extract(Text));
+        Assert.Equal(["ISO-8601"], WithAllowlist("ISO").Extract(Text));
+    }
 }

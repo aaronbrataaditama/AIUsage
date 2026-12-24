@@ -39,6 +39,9 @@
       if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
       return String(n);
     },
+    fmtMoney(n) {
+      return '$' + (n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    },
     fmtDate(iso) {
       if (!iso) return '';
       const d = new Date(iso);

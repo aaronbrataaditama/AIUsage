@@ -1,6 +1,36 @@
 # PROGRESS — AI Usage Tracker
 
-_Last updated: 2026-09-30_
+_Last updated: 2026-12-24_
+
+## 2026-12-24: Top tickets `$` view; replies counted once — version bumped to **1.2.0**
+
+**Token figures dropped by roughly half, on purpose.** Claude Code writes one reply as several
+transcript lines (one per content block) and repeats the same `usage` on each; every total summed the
+lines. Forking a session also copies earlier replies into the new transcript. Usage is now counted per
+API message id: schema **v9** adds `ReplyUsage` (one row per billed reply), and the `Sessions` token
+columns and `SessionDailyTokens` are derived from it (`ReplyUsageRepo.RecomputeSession`) instead of
+being added to. A one-time backfill on the first scan corrects stored sessions; those whose transcript
+is gone keep their old, too-high numbers.
+
+The dashboard's Top tickets chart gains a `$` view: estimated API list-price cost, its own top 10 by
+cost, sub-agents included (they were about 60% of local spend, and are now scanned into `ReplyUsage` with
+`is_subagent = 1`). They stay out of every token figure on the dashboard. Tickets that include
+sessions priced from old totals say so in the tooltip.
+
+Prices moved from `session.js` to `Pricing/ModelRates.cs`, the only price table, refreshed against
+Anthropic's pricing page on 2026-12-24: Opus 5.5+, Fable 5.2, Haiku 5.5 with its 100k-prompt tier,
+cheaper Sonnet 5.5+ cache reads, and 1-hour cache writes at their own rate. Fast mode, batch and
+data-residency pricing are not modelled.
+
+Seeing the `$` view exposed bad links: "UTF-8" topped the chart because anything shaped like a JIRA key
+in a prompt became a ticket, while sessions titled with their real ClickUp id weren't linked. A
+ClickUp id at the start of a session title is now linked (source `title`), and known lookalikes
+(UTF, SHA, ISO, CVE, CWE, RFC, AES, RSA, line ranges like L106-118) are ignored unless the allowlist
+names them. Schema **v10** applies both to stored sessions once; manual/confirmed links are kept. Sessions
+marked not ticket-related whose title starts with a ClickUp id are linked and unmarked in that same pass.
+
+Verified by scanning a copy of the dev DB: reply count, in+out tokens and cost matched an independent
+script over the same transcripts exactly, and a second scan changed nothing.
 
 ## 2026-09-30: Live Code ticket picker ranks ClickUp tickets by status priority — version bumped to **1.1.3**
 

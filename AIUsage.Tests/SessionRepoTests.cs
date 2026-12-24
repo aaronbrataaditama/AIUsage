@@ -64,19 +64,21 @@ public class SessionRepoTests
     }
 
     [Fact]
-    public void Upsert_accumulates_token_counters_for_the_same_session()
+    public void Upsert_accumulates_tool_counters_but_leaves_token_totals_to_RecomputeSession()
     {
         using var db = new TestDb();
-        SessionRepo.Upsert(db.Conn, NewAgg("s1"));              // input 10
-        SessionRepo.Upsert(db.Conn, new SessionAggregate        // input 5
+        SessionRepo.Upsert(db.Conn, NewAgg("s1"));              // input 10, edits 2
+        SessionRepo.Upsert(db.Conn, new SessionAggregate        // a later slice of the transcript
         {
             SessionId = "s1",
             FilePath = File1,
             InputTokens = 5,
+            EditCount = 3,
         });
 
         var row = SessionRepo.Get(db.Conn, "s1")!;
-        Assert.Equal(15L, Convert.ToInt64(row["inputTokens"]));
+        Assert.Equal(5L, Convert.ToInt64(row["editCount"]));
+        Assert.Equal(10L, Convert.ToInt64(row["inputTokens"]));
     }
 
     [Fact]
